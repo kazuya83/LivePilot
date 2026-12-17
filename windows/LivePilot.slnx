@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="LivePilot.Core/LivePilot.Core.csproj" />
+  <Project Path="LivePilot.Core.Tests/LivePilot.Core.Tests.csproj" />
+  <Project Path="LivePilot.Windows/LivePilot.Windows.csproj" />
+</Solution>
