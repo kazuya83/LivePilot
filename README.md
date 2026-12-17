@@ -31,14 +31,21 @@ open build/LivePilot.app
 
 ## 使い方（Windows）
 
-Mac の上でビルドできます（`brew install dotnet` が必要）。
+PowerShell（ターミナル）に次の 1 行を貼り付けます。管理者権限も .NET のインストールも要りません。
 
-```bash
-./scripts/build-windows.sh              # build/windows-x64/LivePilot.exe ができる
-ARCH=arm64 ./scripts/build-windows.sh   # ARM 版の Windows 用
+```powershell
+irm https://raw.githubusercontent.com/kazuya83/LivePilot/main/install.ps1 | iex
 ```
 
-できた `LivePilot.exe` を Windows 10（2004 以降）か 11 のパソコンにコピーして起動します。.NET を入れる必要はありません。
+`%LOCALAPPDATA%\Programs\LivePilot` に入り、スタートメニューとデスクトップにショートカットができて、そのまま起動します。Windows 10（2004 以降）か 11 が必要です。ARM 版の Windows には ARM 用が入ります。
+
+| やりたいこと | コマンド |
+|---|---|
+| 新しい版に入れ替える | 同じ 1 行をもう一度実行する |
+| 版を指定して入れる | `$env:LIVEPILOT_VERSION = "0.1.0"; irm https://raw.githubusercontent.com/kazuya83/LivePilot/main/install.ps1 \| iex` |
+| アンインストールする | `$env:LIVEPILOT_UNINSTALL = "1"; irm https://raw.githubusercontent.com/kazuya83/LivePilot/main/install.ps1 \| iex` |
+
+初めて起動するとき、Windows が「PC が保護されました」と出すことがあります（署名していないため）。「詳細情報」→「実行」で進めます。
 
 声で使うには、Windows の設定を確かめてください。
 
@@ -80,6 +87,17 @@ Anthropic の API キーは、初回の窓かメニューの「API キーを設�
 - 料金は API の従量課金です。コマ 1 枚でおよそ 1,500 トークン前後かかります。
 - 取り込むのはメインの画面だけです。
 - ログは、Mac では `~/Library/Logs/LivePilot/livepilot.log`、Windows では `%LOCALAPPDATA%\LivePilot\livepilot.log` に出ます。
+
+## Windows 版を配る（開発者向け）
+
+Mac の上でビルドして、GitHub の Release に載せます（`brew install dotnet` と `gh` が必要）。`install.ps1` は、いちばん新しい Release の zip を取りに来ます。
+
+```bash
+./scripts/build-windows.sh       # 手元で試すだけ: build/windows-x64/LivePilot.exe
+./scripts/release-windows.sh     # x64 と ARM 用をビルドして Release に載せる
+```
+
+版の番号は `windows/LivePilot.Windows/LivePilot.Windows.csproj` の `<Version>` です。新しい版を出すときは、ここを上げてから `release-windows.sh` を動かします。
 
 ## 開発
 
