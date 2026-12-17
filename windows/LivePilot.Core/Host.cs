@@ -1,5 +1,7 @@
 namespace LivePilot.Core;
 
+public enum PilotBackendKind { Auto, Api, ClaudeCode }
+
 public enum PilotStatus { Idle, Listening, Hearing, Thinking, Acting, Error }
 
 public enum MouseButton { Left, Right, Middle }
@@ -61,6 +63,14 @@ public sealed class PilotSettings
     public double SpeculateAfter { get; set; } = 0.25;
     public double CommitAfter { get; set; } = 0.7;
     public string? ApiKey { get; set; }
+    /// <summary>Claude へのつなぎ方。Auto は、API キーがあればそれを、無ければ Claude Code を使う。</summary>
+    public PilotBackendKind Backend { get; set; } = PilotBackendKind.Auto;
+    /// <summary>claude コマンドの場所。null なら PATH から探す。</summary>
+    public string? ClaudeCodePath { get; set; }
+
+    public PilotBackendKind ResolvedBackend => Backend != PilotBackendKind.Auto ? Backend
+        : string.IsNullOrWhiteSpace(ApiKey) && ClaudeCodeBackend.FindExecutable(ClaudeCodePath) != null
+            ? PilotBackendKind.ClaudeCode : PilotBackendKind.Api;
     /// <summary>試験用。ふつうは null（Anthropic の API）。</summary>
     public string? BaseUrl { get; set; }
     public string SystemPrompt { get; set; } = Prompts.Windows;

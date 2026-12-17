@@ -24,6 +24,10 @@ public sealed class WinSettings
     public double SpeculateAfter { get; set; } = 0.25;
     public double CommitAfter { get; set; } = 0.7;
     public string? EncryptedApiKey { get; set; }
+    /// <summary>Claude へのつなぎ方。Auto / Api / ClaudeCode。</summary>
+    public string Backend { get; set; } = "Auto";
+    /// <summary>claude コマンドの場所。空なら自動で探す。</summary>
+    public string? ClaudeCodePath { get; set; }
 
     private static readonly string Folder =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LivePilot");
@@ -87,6 +91,8 @@ public sealed class WinSettings
         target.SpeculateAfter = SpeculateAfter;
         target.CommitAfter = CommitAfter;
         target.ApiKey = GetApiKey();
+        target.Backend = Enum.TryParse<PilotBackendKind>(Backend, ignoreCase: true, out var kind) ? kind : PilotBackendKind.Auto;
+        target.ClaudeCodePath = string.IsNullOrWhiteSpace(ClaudeCodePath) ? null : ClaudeCodePath;
         target.BaseUrl = Environment.GetEnvironmentVariable("ANTHROPIC_BASE_URL");
         target.SystemPrompt = Prompts.Windows;
     }

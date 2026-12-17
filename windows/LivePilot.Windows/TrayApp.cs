@@ -70,6 +70,14 @@ public sealed class TrayApp : ApplicationContext
     private readonly ToolStripMenuItem _speakItem = new("返事を読み上げる");
     private readonly ToolStripMenuItem _fastItem = new("高速モード（Opus 5.5 のみ・料金 2 倍）");
     private readonly List<ToolStripMenuItem> _modelItems = [];
+    private readonly List<ToolStripMenuItem> _backendItems = [];
+
+    private static readonly (string Id, string Title)[] Backends =
+    [
+        ("Auto", "自動（API キーがあれば API、無ければ Claude Code）"),
+        ("ClaudeCode", "Claude Code（ログイン済みの契約プランを使う）"),
+        ("Api", "API キー（従量課金）"),
+    ];
 
     public TrayApp()
     {
@@ -94,8 +102,10 @@ public sealed class TrayApp : ApplicationContext
         _tray = new NotifyIcon { Icon = SystemIcons.Application, Text = "LivePilot", Visible = true, ContextMenuStrip = BuildMenu() };
         RefreshMenu();
 
-        if (_pilotSettings.ApiKey is null) AskApiKey();
-        _overlay.SetReply("Ctrl+Alt+Space で聞き取りを始めます。タスクトレイのアイコンからも操作できます。");
+        // Claude Code が入っていれば、API キーが無くてもそのまま使える。
+        if (_pilotSettings.ResolvedBackend == PilotBackendKind.Api && _pilotSettings.ApiKey is null) AskApiKey();
+        _agent.Warm();
+        _overlay.SetReply($"Ctrl+Alt+Space で聞き取りを始めます。タスクトレイのアイコンからも操作できます。（{ConnectionLabel()}）");
     }
 
     private double Now => _clock.Elapsed.TotalSeconds;
@@ -122,6 +132,20 @@ public sealed class TrayApp : ApplicationContext
             models.DropDownItems.Add(item);
         }
         menu.Items.Add(models);
+        var backends = new ToolStripMenuItem("つなぎ方");
+        foreach (var (id, title) in Backends)
+        {
+            var item = new ToolStripMenuItem(title) { Tag = id };
+            item.Click += (_, _) =>
+            {
+                _settings.Backend = id;
+                SaveSettings();
+                _overlay.SetReply(ConnectionLabel());
+            };
+            _backendItems.Add(item);
+            backends.DropDownItems.Add(item);
+        }
+        menu.Items.Add(backends);
         _fastItem.Click += (_, _) => { _settings.FastMode = !_settings.FastMode; SaveSettings(); };
         menu.Items.Add(_fastItem);
         menu.Items.Add("API キーを設定…", null, (_, _) => AskApiKey());
@@ -134,8 +158,15 @@ public sealed class TrayApp : ApplicationContext
     {
         _settings.Save();
         _settings.ApplyTo(_pilotSettings);
+        _agent.Warm();
         RefreshMenu();
     }
+
+    private string ConnectionLabel() => _pilotSettings.ResolvedBackend == PilotBackendKind.ClaudeCode
+        ? (ClaudeCodeBackend.FindExecutable(_pilotSettings.ClaudeCodePath) is null
+            ? "Claude Code が見つかりません。インストールしてログインするか、API キーを設定してください"
+            : "Claude Code のログインでつなぎます")
+        : (_pilotSettings.ApiKey is null ? "API キーが未設定です" : "API キーでつなぎます");
 
     private void RefreshMenu()
     {
@@ -144,6 +175,7 @@ public sealed class TrayApp : ApplicationContext
         _speakItem.Checked = _settings.SpeakReplies;
         _fastItem.Checked = _settings.FastMode;
         foreach (var item in _modelItems) item.Checked = (string?)item.Tag == _settings.Model;
+        foreach (var item in _backendItems) item.Checked = string.Equals((string?)item.Tag, _settings.Backend, StringComparison.OrdinalIgnoreCase);
     }
 
     private async void ToggleListening()
@@ -160,6 +192,7 @@ public sealed class TrayApp : ApplicationContext
             else
             {
                 await _speech.StartAsync();
+                _agent.Warm();
                 _agent.Listening = true;
                 _overlay.SetReply("");
             }
@@ -176,6 +209,7 @@ public sealed class TrayApp : ApplicationContext
         if (Prompt.Ask("Anthropic の API キー", "sk-ant- で始まるキーを入れてください。暗号化してこのパソコンに保存します。", secret: true) is not { } key) return;
         _settings.SetApiKey(key);
         _settings.ApplyTo(_pilotSettings);
+        _overlay.SetReply(ConnectionLabel());
     }
 
     private async void Speak(string text)
@@ -191,6 +225,7 @@ public sealed class TrayApp : ApplicationContext
     {
         if (disposing)
         {
+            _agent.Shutdown();
             _tray.Visible = false;
             _tray.Dispose();
             _tick.Dispose();

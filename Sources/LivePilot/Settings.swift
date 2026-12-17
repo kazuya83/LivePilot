@@ -39,6 +39,23 @@ enum Settings {
         ProcessInfo.processInfo.environment["ANTHROPIC_BASE_URL"] ?? "https://api.anthropic.com"
     }
 
+    /// Claude へのつなぎ方。auto は、API キーがあればそれを、無ければ Claude Code を使う。
+    enum Backend: String { case auto, api, claudeCode }
+
+    static var backend: Backend {
+        get { Backend(rawValue: d.string(forKey: "backend") ?? "") ?? .auto }
+        set { d.set(newValue.rawValue, forKey: "backend") }
+    }
+    /// claude コマンドの場所。指定しなければ自動で探す。
+    static var claudeCodePath: String? {
+        let path = d.string(forKey: "claudeCodePath") ?? ""
+        return path.isEmpty ? nil : path
+    }
+    static var resolvedBackend: Backend {
+        if backend != .auto { return backend }
+        return apiKey == nil && ClaudeCodeSession.findExecutable() != nil ? .claudeCode : .api
+    }
+
     static var apiKey: String? {
         if let env = ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"], !env.isEmpty { return env }
         return Keychain.load()

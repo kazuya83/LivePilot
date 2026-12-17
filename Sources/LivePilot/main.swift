@@ -17,6 +17,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AVSpeechSynthesizerDel
     private var speakItem: NSMenuItem!
     private var fastItem: NSMenuItem!
     private var modelItems: [NSMenuItem] = []
+    private var backendItems: [NSMenuItem] = []
+
+    private static let backends: [(id: Settings.Backend, title: String)] = [
+        (.auto, "自動（API キーがあれば API、無ければ Claude Code）"),
+        (.claudeCode, "Claude Code（ログイン済みの契約プランを使う）"),
+        (.api, "API キー（従量課金）"),
+    ]
 
     private static let models: [(id: String, title: String)] = [
         ("claude-opus-5-5", "Claude Opus 5.5（既定）"),
@@ -63,9 +70,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AVSpeechSynthesizerDel
             return
         }
         guard InputController.hasAccessibility(prompt: false) else { return }
-        if Settings.apiKey == nil { askAPIKey() }
+        // Claude Code が入っていれば、API キーが無くてもそのまま使える。
+        if Settings.resolvedBackend == .api, Settings.apiKey == nil { askAPIKey() }
+        agent.warm()
         overlay.setStatus(.idle)
-        overlay.setReply("⌃⌥⌘Space で聞き取りを始めます。メニューバーの ◎ からも操作できます。")
+        overlay.setReply("⌃⌥⌘Space で聞き取りを始めます。メニューバーの ◎ からも操作できます。（\(connectionLabel())）")
     }
 
     // MARK: メニュー
@@ -87,6 +96,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AVSpeechSynthesizerDel
         }
         let modelRoot = menu.addItem(withTitle: "モデル", action: nil, keyEquivalent: "")
         modelRoot.submenu = modelMenu
+        let backendMenu = NSMenu()
+        for (index, backend) in Self.backends.enumerated() {
+            let item = backendMenu.addItem(withTitle: backend.title, action: #selector(chooseBackend(_:)), keyEquivalent: "")
+            item.tag = index
+            item.target = self
+            backendItems.append(item)
+        }
+        let backendRoot = menu.addItem(withTitle: "つなぎ方", action: nil, keyEquivalent: "")
+        backendRoot.submenu = backendMenu
         fastItem = menu.addItem(withTitle: "高速モード（Opus 5.5 のみ・料金 2 倍）", action: #selector(toggleFast), keyEquivalent: "")
         menu.addItem(withTitle: "API キーを設定…", action: #selector(askAPIKey), keyEquivalent: "")
         menu.addItem(.separator())
@@ -102,6 +120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AVSpeechSynthesizerDel
         speakItem.state = Settings.speakReplies ? .on : .off
         fastItem.state = Settings.fastMode ? .on : .off
         for item in modelItems { item.state = Self.models[item.tag].id == Settings.model ? .on : .off }
+        for item in backendItems { item.state = Self.backends[item.tag].id == Settings.backend ? .on : .off }
     }
 
     @objc func toggleListening() {
@@ -120,6 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AVSpeechSynthesizerDel
             }
             do {
                 try speech.start()
+                agent.warm()
                 agent.listening = true
                 overlay.setReply("")
             } catch {
@@ -150,7 +170,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AVSpeechSynthesizerDel
 
     @objc private func chooseModel(_ sender: NSMenuItem) {
         Settings.model = Self.models[sender.tag].id
+        agent.warm()
         refreshMenu()
+    }
+
+    @objc private func chooseBackend(_ sender: NSMenuItem) {
+        Settings.backend = Self.backends[sender.tag].id
+        agent.warm()
+        overlay.setReply(connectionLabel())
+        refreshMenu()
+    }
+
+    private func connectionLabel() -> String {
+        if Settings.resolvedBackend == .claudeCode {
+            return ClaudeCodeSession.findExecutable() == nil
+                ? "Claude Code が見つかりません。インストールしてログインするか、API キーを設定してください"
+                : "Claude Code のログインでつなぎます"
+        }
+        return Settings.apiKey == nil ? "API キーが未設定です" : "API キーでつなぎます"
     }
 
     @objc private func askAPIKey() {
@@ -163,6 +200,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, AVSpeechSynthesizerDel
     }
 
     @objc private func quit() {
+        ClaudeCodeSession.shutdown()
         NSApp.terminate(nil)
     }
 

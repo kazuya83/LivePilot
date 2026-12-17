@@ -57,7 +57,19 @@ irm https://raw.githubusercontent.com/kazuya83/LivePilot/main/install.ps1 | iex
 
 ## 共通の操作
 
-Anthropic の API キーは、初回の窓かメニューの「API キーを設定…」で入れます（Mac はキーチェーン、Windows は暗号化して保存）。
+### Claude へのつなぎ方
+
+どちらか片方があれば使えます。メニューの「つなぎ方」で選べます（既定は「自動」）。
+
+| つなぎ方 | 必要なもの | 料金 |
+|---|---|---|
+| Claude Code | このパソコンに [Claude Code](https://claude.com/claude-code) が入っていて、ログイン済みであること | Claude の契約プラン（Pro / Max など）の利用枠を使う |
+| API キー | Anthropic の API キー。メニューの「API キーを設定…」で入れる（Mac はキーチェーン、Windows は暗号化して保存） | 使った分だけの従量課金 |
+
+「自動」は、API キーが入っていれば API、無ければ Claude Code を使います。
+
+Claude Code でつなぐときは、`claude` コマンドを「道具なし・会話だけ」で裏で動かし、画面の画像を渡して、操作を 1 行ずつの JSON で返してもらいます。ファイルを触る・コマンドを動かすといった Claude Code の機能は外してあり、パソコンを操作するのは LivePilot だけです。起動の待ち時間を無くすため、次の指示用の `claude` を 1 つ先に立ち上げています。
+
 
 | 操作 | Mac | Windows |
 |---|---|---|
@@ -79,12 +91,14 @@ Anthropic の API キーは、初回の窓かメニューの「API キーを設�
 | `framesPerSecond` | 5 | 取り込む速さ |
 | `effort` | low | 考える深さ（low / medium / high） |
 | `locale` | ja-JP | 聞き取る言語 |
-| `fallbacks` | true | 安全上の理由で断られたとき、別のモデルで続ける |
+| `fallbacks` | true | 安全上の理由で断られたとき、別のモデルで続ける（API キーのときだけ） |
+| `backend` | auto | つなぎ方（auto / api / claudeCode）。メニューからも選べる |
+| `claudeCodePath` | （自動で探す） | `claude` コマンドの場所 |
 
 ## 気をつけること
 
-- 画面のコマは Anthropic の API に送られます。見られて困るものは閉じてから使ってください。
-- 料金は API の従量課金です。コマ 1 枚でおよそ 1,500 トークン前後かかります。
+- 画面のコマは、どちらのつなぎ方でも Anthropic に送られます。見られて困るものは閉じてから使ってください。
+- API キーでつなぐと従量課金で、コマ 1 枚でおよそ 1,500 トークン前後かかります。Claude Code でつなぐと、契約プランの利用枠を使います（使いすぎると、Claude Code 側の上限に当たります）。
 - 取り込むのはメインの画面だけです。
 - ログは、Mac では `~/Library/Logs/LivePilot/livepilot.log`、Windows では `%LOCALAPPDATA%\LivePilot\livepilot.log` に出ます。
 
@@ -110,7 +124,7 @@ dotnet test windows/LivePilot.Core.Tests    # Windows 版の中核ロジック�
 |---|---|
 | `Sources/LivePilotCore` | Mac 版のうち、画面や音に触らない部分（Swift） |
 | `Sources/LivePilot` | Mac 版のアプリ本体。`Agent.swift` が全体の流れ |
-| `windows/LivePilot.Core` | Windows 版の頭脳部分（C#、公式の Anthropic SDK）。OS に触らないので Mac でもテストできる。`PilotAgent.cs` が全体の流れ |
+| `windows/LivePilot.Core` | Windows 版の頭脳部分（C#）。OS に触らないので Mac でもテストできる。`PilotAgent.cs` が全体の流れ、`Backend.cs` が API（公式の Anthropic SDK）、`ClaudeCodeBackend.cs` が Claude Code でのつなぎ方 |
 | `windows/LivePilot.Windows` | Windows の部品（画面の取り込み・マウスとキーボード・音声認識・重ねる表示・タスクトレイ） |
 
-Mac 版と Windows 版は同じ設計を別の言語で書いています。Claude への指示文（`Agent.swift` の `systemPrompt` と `windows/LivePilot.Core/Host.cs` の `Prompts.Windows`）や先読みの決まりを変えるときは、両方を直してください。
+Mac 版と Windows 版は同じ設計を別の言語で書いています。Claude への指示文（`Agent.swift` の `systemPrompt` と `windows/LivePilot.Core/Host.cs` の `Prompts.Windows`）、Claude Code 用の操作の書き方（`ClaudeCodeSession.swift` の `protocolText` と `ClaudeCodeBackend.cs` の `Protocol`）、先読みの決まりを変えるときは、両方を直してください。

@@ -1,9 +1,5 @@
 using System.Text;
 using System.Text.Json;
-using Anthropic;
-using Anthropic.Exceptions;
-using Anthropic.Models.Beta;
-using Anthropic.Models.Beta.Messages;
 
 namespace LivePilot.Core;
 
@@ -26,6 +22,8 @@ public sealed class PilotAgent
     private readonly ActivityLog _log = new();
     private readonly UtteranceTracker _tracker;
     private Run? _current;
+    private IPilotBackend? _backend;
+    private string _backendKey = "";
     private bool _confirming;
     private bool _listening;
 
@@ -50,29 +48,13 @@ public sealed class PilotAgent
         public Task? Task { get; set; }
     }
 
-    private sealed class ToolResult
-    {
-        public required string Id { get; init; }
-        public string? Toolset { get; init; }
-        public bool IsError { get; set; }
-        public List<Block> Content { get; } = [];
-    }
-
     private sealed class StepState
     {
-        public List<ToolResult> Results { get; } = [];
+        public List<ActionResult> Results { get; } = [];
         public bool Failed { get; set; }
         public bool Acted { get; set; }
         public bool EndsWithImage { get; set; }
         public StringBuilder Text { get; } = new();
-    }
-
-    private sealed class PendingTool
-    {
-        public required string Id { get; init; }
-        public required string Name { get; init; }
-        public string? Toolset { get; init; }
-        public StringBuilder Json { get; } = new();
     }
 
     public bool Listening
@@ -201,212 +183,96 @@ public sealed class PilotAgent
 
     // ---- Claude とのやり取り
 
-    private static readonly JsonElement StringType = JsonSerializer.SerializeToElement(new { type = "string" });
-
-    private static readonly BetaToolUnion[] Tools =
-    [
-        new BetaToolUnion(new BetaComputerToolset20260801()),
-        new BetaTool
-        {
-            Name = "confirm_with_user",
-            Description = "取り返しのつかない操作や、外に向けた操作（送信・投稿・購入・削除など）の直前に、ユーザーに確かめる。ユーザーが「進める」を選んだときだけ続ける。",
-            InputSchema = new()
-            {
-                Properties = new Dictionary<string, JsonElement>
-                {
-                    ["question"] = JsonSerializer.SerializeToElement(new
-                    {
-                        type = "string",
-                        description = "これから何をするのかを、ユーザーの言語で 1〜2 文で。",
-                    }),
-                },
-                Required = ["question"],
-            },
-            EagerInputStreaming = true,
-        },
-        new BetaTool
-        {
-            Name = "annotate",
-            Description = "画面の上に枠と短いラベルを重ねて、場所を示す。ユーザーには見えるが、あなたに届く画面には写らない。",
-            InputSchema = new()
-            {
-                Properties = new Dictionary<string, JsonElement>
-                {
-                    ["boxes"] = JsonSerializer.SerializeToElement(new
-                    {
-                        type = "array",
-                        items = new
-                        {
-                            type = "object",
-                            properties = new
-                            {
-                                region = new
-                                {
-                                    type = "array",
-                                    items = new { type = "number" },
-                                    description = "[x0, y0, x1, y1]。全画面の画像のピクセル。",
-                                },
-                                label = StringType,
-                            },
-                            required = new[] { "region" },
-                        },
-                    }),
-                    ["seconds"] = JsonSerializer.SerializeToElement(new { type = "number", description = "出しておく秒数。省くと 6 秒。" }),
-                },
-                Required = ["boxes"],
-            },
-            EagerInputStreaming = true,
-        },
-    ];
-
-    private AnthropicClient CreateClient()
+    /// <summary>設定（接続方法・モデルなど）が変わっていたら、つなぎ先を作り直す。</summary>
+    private IPilotBackend Backend()
     {
-        if (string.IsNullOrWhiteSpace(_settings.ApiKey))
+        var key = $"{_settings.ResolvedBackend}|{_settings.Model}|{_settings.Effort}|{_settings.ClaudeCodePath}";
+        if (_backend is null || key != _backendKey)
         {
-            throw new PilotException("API キーがまだ入っていません。メニューの「API キーを設定…」から入れてください。");
+            _backend?.Dispose();
+            _backend = _settings.ResolvedBackend == PilotBackendKind.ClaudeCode
+                ? new ClaudeCodeBackend(_settings, _host.Log)
+                : new ApiBackend(_settings);
+            _backendKey = key;
         }
-        return _settings.BaseUrl is { } url
-            ? new AnthropicClient { ApiKey = _settings.ApiKey, BaseUrl = url }
-            : new AnthropicClient { ApiKey = _settings.ApiKey };
+        return _backend;
     }
 
-    private MessageCreateParams BuildParams(List<BetaMessageParam> messages)
+    /// <summary>次の指示にすぐ応えられるよう、つなぎ先を先に用意しておく。</summary>
+    public void Warm()
     {
-        var model = _settings.Model;
-        var parameters = new MessageCreateParams
-        {
-            Model = model,
-            MaxTokens = 4096,
-            System = _settings.SystemPrompt,
-            Tools = Tools,
-            OutputConfig = new BetaOutputConfig { Effort = _settings.Effort },
-            CacheControl = new BetaCacheControlEphemeral(),
-            Messages = messages.ToList(),
-        };
-        // 安全上の理由で断られたとき、別のモデルで続ける（Haiku には無い仕組み）。
-        if (_settings.Fallbacks && !model.Contains("haiku"))
-        {
-            parameters = parameters with { Fallbacks = new Default(), Betas = [AnthropicBeta.ServerSideFallback2026_07_01] };
-        }
-        if (_settings.FastMode && model == "claude-opus-5-5") parameters = parameters with { Speed = Speed.Fast };
-        return parameters;
+        try { Backend().Warm(); }
+        catch (Exception error) { _host.Log($"warm failed: {error.Message}"); }
     }
 
-    private static BetaImageBlockParam Image(byte[] jpeg) => new()
+    public void Shutdown()
     {
-        Source = new BetaBase64ImageSource { Data = Convert.ToBase64String(jpeg), MediaType = "image/jpeg" },
-    };
-
-    /// <summary>Claude の返事の中身を、次のリクエストに入れる形に直す。</summary>
-    private static List<BetaContentBlockParam> Echo(BetaMessage message)
-    {
-        var content = new List<BetaContentBlockParam>();
-        foreach (var block in message.Content)
-        {
-            if (block.TryPickText(out var text))
-            {
-                content.Add(new BetaTextBlockParam { Text = text.Text });
-            }
-            else if (block.TryPickThinking(out var thinking))
-            {
-                content.Add(new BetaThinkingBlockParam { Thinking = thinking.Thinking, Signature = thinking.Signature });
-            }
-            else if (block.TryPickRedactedThinking(out var redacted))
-            {
-                content.Add(new BetaRedactedThinkingBlockParam { Data = redacted.Data });
-            }
-            else
-            {
-                var json = block.Json;
-                var type = json.TryGetProperty("type", out var t) ? t.GetString() : null;
-                var raw = new Dictionary<string, JsonElement>();
-                if (type == "tool_use")
-                {
-                    foreach (var key in (string[])["type", "id", "name", "input", "toolset_name"])
-                    {
-                        if (json.TryGetProperty(key, out var value)) raw[key] = value;
-                    }
-                    content.Add(BetaToolUseBlockParam.FromRawUnchecked(raw));
-                }
-                else if (type == "fallback")
-                {
-                    foreach (var property in json.EnumerateObject()) raw[property.Name] = property.Value;
-                    content.Add(BetaFallbackBlockParam.FromRawUnchecked(raw));
-                }
-                else
-                {
-                    throw new PilotException($"扱えない種類の返事が届きました: {type}");
-                }
-            }
-        }
-        return content;
+        _current?.Cancel.Cancel();
+        _backend?.Dispose();
+        _backend = null;
     }
 
     private async Task ExecuteAsync(Run run)
     {
         var ct = run.Cancel.Token;
+        IPilotConversation? conversation = null;
         try
         {
             var frame = _host.LatestFrameJpeg()
                 ?? throw new PilotException("画面がまだ取り込めていません。");
-            var client = CreateClient();
-            var prompt = $"これまでの作業の記録:\n{_log.Rendered}\n\nユーザーの指示: {run.Text}";
-            var messages = new List<BetaMessageParam>
+            conversation = Backend().Open();
+            var size = _host.Mapper is { } m ? $"添えた画面の画像は {m.FrameWidth}x{m.FrameHeight} ピクセルです。\n\n" : "";
+            var prompt = $"{size}これまでの作業の記録:\n{_log.Rendered}\n\nユーザーの指示: {run.Text}";
+            var state = new StepState();
+            async Task OnEvent(TurnEvent e)
             {
-                new BetaUserMessageParam
+                switch (e)
                 {
-                    Content = new List<BetaContentBlockParam> { Image(frame), new BetaTextBlockParam { Text = prompt } },
-                },
-            };
+                    case TurnEvent.TextDelta delta:
+                        state.Text.Append(delta.Text);
+                        var soFar = state.Text.ToString();
+                        if (run.Committed && !soFar.TrimStart().StartsWith('[')) _host.SetReply(soFar.Trim());
+                        break;
+                    case TurnEvent.Action action:
+                        // 先読み中はここで止まり、言い終わりが確かめられたら続きから実行する。
+                        await WaitCommittedAsync(run);
+                        _host.SetStatus(PilotStatus.Acting);
+                        state.Results.Add(await RunToolAsync(action.Call, state, run));
+                        break;
+                }
+            }
+
             var reply = "";
+            var summary = await conversation.StartAsync(frame, prompt, OnEvent, ct);
             for (var step = 1; ; step++)
             {
-                if (step > _settings.MaxSteps)
-                {
-                    reply = "手順が多くなりすぎたので、いったん止めました。";
-                    break;
-                }
-                var state = new StepState();
-                var stream = client.Beta.Messages.CreateStreaming(BuildParams(messages), ct);
-                var message = await Watch(stream, run, state).Aggregate();
                 await WaitCommittedAsync(run);
-                var text = string.Concat(message.Content.Select(b => b.TryPickText(out var t) ? t.Text : ""));
-                var stopReason = message.RawData.TryGetValue("stop_reason", out var sr) && sr.ValueKind == JsonValueKind.String
-                    ? sr.GetString() : null;
-
-                if (stopReason == "refusal")
+                if (summary.End == TurnEnd.Refusal)
                 {
                     reply = "この依頼には対応できませんでした。";
                     break;
                 }
-                if (stopReason == "tool_use" && state.Results.Count > 0)
+                if (summary.End != TurnEnd.Actions || state.Results.Count == 0)
                 {
-                    messages.Add(new BetaAssistantMessageParam { Content = Echo(message) });
-                    if (state.Acted) await _host.WaitForSettleAsync(ct);
-                    ct.ThrowIfCancellationRequested();
-                    if (!state.EndsWithImage && !state.Failed && _host.LatestFrameJpeg() is { } latest)
-                    {
-                        // 最後の結果に最新の画面を添える。
-                        state.Results[^1].Content.Add(Image(latest));
-                    }
-                    messages.Add(new BetaUserMessageParam
-                    {
-                        Content = state.Results.Select(r =>
-                        {
-                            var result = new BetaToolResultBlockParam { ToolUseID = r.Id, IsError = r.IsError, Content = r.Content };
-                            return (BetaContentBlockParam)(r.Toolset is null ? result : result with { ToolsetName = r.Toolset });
-                        }).ToList(),
-                    });
-                    _host.SetStatus(PilotStatus.Thinking);
-                    continue;
+                    reply = summary.End == TurnEnd.MaxTokens && summary.Text.Length == 0 ? "返事が長くなりすぎて途中で切れました。" : summary.Text;
+                    break;
                 }
-                if (stopReason == "pause_turn")
+                if (step >= _settings.MaxSteps)
                 {
-                    messages.Add(new BetaAssistantMessageParam { Content = Echo(message) });
-                    continue;
+                    reply = "手順が多くなりすぎたので、いったん止めました。";
+                    break;
                 }
-                reply = stopReason == "max_tokens" && text.Length == 0 ? "返事が長くなりすぎて途中で切れました。" : text;
-                break;
+                if (state.Acted) await _host.WaitForSettleAsync(ct);
+                ct.ThrowIfCancellationRequested();
+                if (!state.EndsWithImage && !state.Failed && _host.LatestFrameJpeg() is { } latest)
+                {
+                    // 最後の結果に最新の画面を添える。
+                    state.Results[^1].Image = latest;
+                }
+                var results = state.Results;
+                state = new StepState();
+                _host.SetStatus(PilotStatus.Thinking);
+                summary = await conversation.ContinueAsync(results, OnEvent, ct);
             }
 
             var cleaned = reply.Trim();
@@ -432,7 +298,7 @@ public sealed class PilotAgent
             _host.Log($"error: {error}");
             if (run.Committed)
             {
-                _host.ShowError(Describe(error));
+                _host.ShowError(Backend().Describe(error));
                 if (ReferenceEquals(_current, run)) _current = null;
                 return;
             }
@@ -441,6 +307,10 @@ public sealed class PilotAgent
         {
             // 止めたあとに届いた通信エラーは無視する。
         }
+        finally
+        {
+            if (conversation != null) await conversation.DisposeAsync();
+        }
         if (ReferenceEquals(_current, run))
         {
             _current = null;
@@ -448,68 +318,14 @@ public sealed class PilotAgent
         }
     }
 
-    private static string Describe(Exception error) => error switch
-    {
-        PilotException e => e.Message,
-        AnthropicUnauthorizedException => "API キーが正しくありません（401）。メニューの「API キーを設定…」で入れ直してください。",
-        AnthropicRateLimitException => "利用の上限に当たりました（429）。少し待ってからもう一度お試しください。",
-        AnthropicApiException e => $"Claude API のエラー: {e.Message}",
-        HttpRequestException e => $"Claude につながりません: {e.Message}",
-        _ => error.Message,
-    };
-
-    /// <summary>ストリームを見ながら、操作が 1 つ完成するたびに実行する。イベントはそのまま下流に流す。</summary>
-    private async IAsyncEnumerable<BetaRawMessageStreamEvent> Watch(
-        IAsyncEnumerable<BetaRawMessageStreamEvent> source, Run run, StepState state)
-    {
-        var pending = new Dictionary<long, PendingTool>();
-        await foreach (var ev in source)
-        {
-            if (ev.TryPickContentBlockStart(out var start))
-            {
-                var block = ev.Json.GetProperty("content_block");
-                if (block.GetProperty("type").GetString() == "tool_use")
-                {
-                    pending[start.Index] = new PendingTool
-                    {
-                        Id = block.GetProperty("id").GetString() ?? "",
-                        Name = block.GetProperty("name").GetString() ?? "",
-                        Toolset = block.TryGetProperty("toolset_name", out var ts) ? ts.GetString() : null,
-                    };
-                }
-            }
-            else if (ev.TryPickContentBlockDelta(out var delta))
-            {
-                if (delta.Delta.TryPickText(out var text))
-                {
-                    state.Text.Append(text.Text);
-                    var soFar = state.Text.ToString();
-                    if (run.Committed && !soFar.StartsWith('[')) _host.SetReply(soFar);
-                }
-                else if (delta.Delta.TryPickInputJson(out var input) && pending.TryGetValue(delta.Index, out var tool))
-                {
-                    tool.Json.Append(input.PartialJson);
-                }
-            }
-            else if (ev.TryPickContentBlockStop(out var stop) && pending.Remove(stop.Index, out var done))
-            {
-                // 先読み中はここで止まり、言い終わりが確かめられたら続きから実行する。
-                await WaitCommittedAsync(run);
-                _host.SetStatus(PilotStatus.Acting);
-                state.Results.Add(await RunToolAsync(done, state, run));
-            }
-            yield return ev;
-        }
-    }
-
     // ---- 操作の実行
 
-    private async Task<ToolResult> RunToolAsync(PendingTool tool, StepState state, Run run)
+    private async Task<ActionResult> RunToolAsync(ActionCall tool, StepState state, Run run)
     {
-        var result = new ToolResult { Id = tool.Id, Toolset = tool.Toolset };
-        ToolResult Done(string text, bool error = false)
+        var result = new ActionResult { Id = tool.Id, Name = tool.Name, Toolset = tool.Toolset };
+        ActionResult Done(string text, bool error = false)
         {
-            result.Content.Add(new BetaTextBlockParam { Text = text });
+            result.Text = text;
             if (error)
             {
                 result.IsError = true;
@@ -518,10 +334,10 @@ public sealed class PilotAgent
             state.EndsWithImage = false;
             return result;
         }
-        ToolResult Picture(byte[]? jpeg)
+        ActionResult Picture(byte[]? jpeg)
         {
             if (jpeg is null) return Done("画面を取り込めませんでした。", error: true);
-            result.Content.Add(Image(jpeg));
+            result.Image = jpeg;
             state.EndsWithImage = true;
             return result;
         }
@@ -539,7 +355,7 @@ public sealed class PilotAgent
         JsonElement args;
         try
         {
-            var raw = tool.Json.ToString();
+            var raw = tool.RawJson;
             args = JsonDocument.Parse(string.IsNullOrWhiteSpace(raw) ? "{}" : raw).RootElement;
             if (args.ValueKind != JsonValueKind.Object) throw new JsonException();
         }
