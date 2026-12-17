@@ -122,7 +122,7 @@ public class AgentTests
 
     // ---- 偽の画面とマウス
 
-    private sealed class FakeHost : IPilotHost
+    internal sealed class FakeHost : IPilotHost
     {
         public ConcurrentQueue<string> Calls { get; } = new();
         public List<PilotStatus> Statuses { get; } = [];
@@ -180,7 +180,7 @@ public class AgentTests
 
     // ---- 画面を持つスレッドの代わり（1 本のスレッドで順番に動かす）
 
-    private sealed class Pump : SynchronizationContext
+    internal sealed class Pump : SynchronizationContext
     {
         private readonly BlockingCollection<(SendOrPostCallback, object?)> _queue = new();
         public override void Post(SendOrPostCallback d, object? state) => _queue.Add((d, state));
@@ -422,7 +422,7 @@ public class AgentTests
     public void MissingKeyAndBadKeyAreExplained() => Pump.Run(async () =>
     {
         var host = new FakeHost();
-        var agent = new PilotAgent(host, new PilotSettings { ApiKey = null });
+        var agent = new PilotAgent(host, new PilotSettings { ApiKey = null, Backend = PilotBackendKind.Api });
         agent.Submit("何かして");
         await agent.Idle;
         Assert.Contains("API キー", host.Error);

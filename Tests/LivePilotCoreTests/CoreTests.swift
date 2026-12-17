@@ -124,6 +124,32 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(log.rendered, "1. b\n2. c")
     }
 
+    // MARK: Claude Code の返事から操作の行を取り出す
+
+    func testActionLineParser() {
+        var parser = ActionLineParser()
+        var events = parser.feed("メモを開き")
+        events += parser.feed("ます\n{\"action\":\"key\",")
+        events += parser.feed("\"text\":\"cmd+space\"}\n```json\n{\"action\":\"type\",\"text\":\"a{b}\"}\n```\n")
+        events += parser.feed("{\"action\":\"screenshot\"}")
+        events += parser.flush()
+        XCTAssertEqual(events, [
+            .text("メモを開きます\n"),
+            .action(id: "action_1", name: "key", raw: "{\"action\":\"key\",\"text\":\"cmd+space\"}"),
+            .action(id: "action_2", name: "type", raw: "{\"action\":\"type\",\"text\":\"a{b}\"}"),
+            .action(id: "action_3", name: "screenshot", raw: "{\"action\":\"screenshot\"}"),
+        ])
+    }
+
+    func testActionLineParserBrokenLine() {
+        var parser = ActionLineParser()
+        let events = parser.feed("{\"action\":\"type\",\"text\":\"abc\n{\"note\":1}\n")
+        XCTAssertEqual(events, [
+            .action(id: "action_1", name: "unknown", raw: "{\"action\":\"type\",\"text\":\"abc"),
+            .action(id: "action_2", name: "unknown", raw: "{"),
+        ])
+    }
+
     // MARK: 座標とキー
 
     func testFrameMapper() {

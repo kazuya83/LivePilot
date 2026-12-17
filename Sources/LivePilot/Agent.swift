@@ -160,7 +160,7 @@ final class Agent {
 
     // MARK: Claude とのやり取り
 
-    private static let systemPrompt = """
+    nonisolated static let systemPrompt = """
     あなたは LivePilot です。ユーザーの Mac の画面を見ながら、声や文字の指示に合わせて、マウスとキーボードをその場で操作します。
 
     ## 画面について
@@ -256,16 +256,20 @@ final class Agent {
             guard let frame = screen.latestFrame() else {
                 throw ScreenError(message: "画面がまだ取り込めていません。画面収録の許可を確かめてください。")
             }
+            let size = screen.mapper.map { "添えた画面の画像は \($0.frameWidth)x\($0.frameHeight) ピクセルです。\n\n" } ?? ""
             let prompt = """
-            これまでの作業の記録:
+            \(size)これまでの作業の記録:
             \(log.rendered)
 
             ユーザーの指示: \(run.text)
             """
+            var reply = ""
+            if Settings.resolvedBackend == .claudeCode {
+                reply = try await converseWithClaudeCode(run, frame: frame, prompt: prompt)
+            } else {
             var messages: [[String: Any]] = [
                 ["role": "user", "content": [imageBlock(frame), ["type": "text", "text": prompt]]],
             ]
-            var reply = ""
             var steps = 0
             loop: while true {
                 steps += 1
@@ -322,6 +326,7 @@ final class Agent {
                     break loop
                 }
             }
+            }
 
             let cleaned = reply.trimmingCharacters(in: .whitespacesAndNewlines)
             let ignored = cleaned.isEmpty || cleaned.contains("[ignore]")
@@ -347,6 +352,65 @@ final class Agent {
             current = nil
             refreshStatus()
         }
+    }
+
+    // MARK: Claude Code でつなぐ
+
+    /// API キーの代わりに、この Mac の Claude Code のログインを使う。流れは API のときと同じ。
+    private func converseWithClaudeCode(_ run: Run, frame: Frame, prompt: String) async throws -> String {
+        let session = try ClaudeCodeSession.take()
+        defer { session.close() }
+        var content: [[String: Any]] = [imageBlock(frame), ["type": "text", "text": prompt]]
+        var steps = 0
+        while true {
+            steps += 1
+            let state = StepState()
+            var names: [String] = []
+            let turn = try await session.send(content) { [weak self] event in
+                guard let self else { return }
+                switch event {
+                case .text(let line):
+                    state.text += line
+                    let soFar = state.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if run.committed, !soFar.hasPrefix("[") { self.overlay.setReply(soFar) }
+                case .action(let id, let name, let raw):
+                    // 先読み中はここで止まり、言い終わりが確かめられたら続きから実行する。
+                    try await self.waitCommitted(run)
+                    self.overlay.setStatus(.acting)
+                    let input = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any]
+                    let block: [String: Any] = ["type": "tool_use", "id": id, "name": name, "input": input ?? [:]]
+                    names.append(name)
+                    state.results.append(await self.runTool(block, inputValid: input != nil, state: state, run: run))
+                }
+            }
+            try await waitCommitted(run)
+            guard turn.hadActions, !state.results.isEmpty else { return turn.text }
+            guard steps < Settings.maxSteps else { return "手順が多くなりすぎたので、いったん止めました。" }
+            if state.acted { await screen.waitForSettle() }
+            try Task.checkCancellation()
+
+            var report = "操作の結果:\n"
+            var images: [[String: Any]] = []
+            for (index, result) in state.results.enumerated() {
+                let blocks = result["content"] as? [[String: Any]] ?? []
+                let text = blocks.first { $0["type"] as? String == "text" }?["text"] as? String
+                let pictures = blocks.filter { $0["type"] as? String == "image" }
+                images += pictures
+                let failed = result["is_error"] as? Bool == true
+                report += "\(index + 1). \(names[index]) → \(failed ? "エラー: " : "")\(text ?? (pictures.isEmpty ? "OK" : "画像を添えます"))\n"
+            }
+            if !state.endsWithImage, !state.failed, let latest = screen.latestFrame() { images.append(imageBlock(latest)) }
+            if !images.isEmpty {
+                report += images.count == 1 ? "添えた画像が、いまの最新の画面です。\n" : "画像は結果の順に添えています。最後の画像が、いまの最新の画面です。\n"
+            }
+            content = [["type": "text", "text": report]] + images
+            overlay.setStatus(.thinking)
+        }
+    }
+
+    /// 次の指示にすぐ応えられるよう、つなぎ先を先に用意しておく。
+    func warm() {
+        if Settings.resolvedBackend == .claudeCode { ClaudeCodeSession.warm() }
     }
 
     // MARK: 操作の実行
